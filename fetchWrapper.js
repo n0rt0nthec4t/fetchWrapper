@@ -12,7 +12,7 @@
 // - Preserve HTTP status and response body details on final errors
 // - Allow transport and delay injection for deterministic tests
 //
-// Code version 2026.10.17
+// Code version 2026.12.02
 // Mark Hulskamp
 'use strict';
 
@@ -270,7 +270,7 @@ async function waitForRetry(delay, delayImplementation, signal) {
     await wait(delay, undefined, { signal });
   } else {
     // Injected delays retain their one-argument contract and may not support cancellation.
-    let onAbort;
+    let onAbort = undefined;
     let cancellation = new Promise((resolve, reject) => {
       onAbort = () => reject(signal.reason);
       signal.addEventListener('abort', onAbort, { once: true });

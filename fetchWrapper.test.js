@@ -27,7 +27,7 @@ test('rejects unsupported requests without calling fetch', async () => {
 });
 
 test('passes GET request options without wrapper bookkeeping', async () => {
-  let receivedOptions;
+  let receivedOptions = undefined;
 
   await fetchWrapper('get', 'https://example.test', { headers: { Accept: 'application/json' }, retry: 1, timeout: 0 }, undefined, {
     fetch: async (url, options) => {
@@ -44,7 +44,7 @@ test('passes GET request options without wrapper bookkeeping', async () => {
 });
 
 test('serialises plain POST bodies and applies a default content type', async () => {
-  let receivedOptions;
+  let receivedOptions = undefined;
 
   await fetchWrapper(
     'post',
@@ -94,7 +94,7 @@ test('preserves native POST body types when detecting plain objects', async () =
 });
 
 test('preserves an existing content type regardless of header casing', async () => {
-  let receivedOptions;
+  let receivedOptions = undefined;
 
   await fetchWrapper(
     'post',
@@ -115,7 +115,7 @@ test('preserves an existing content type regardless of header casing', async () 
 
 test('combines caller cancellation with a configured timeout', async () => {
   let controller = new globalThis.AbortController();
-  let receivedSignal;
+  let receivedSignal = undefined;
 
   await fetchWrapper('get', 'https://example.test', { signal: controller.signal, timeout: 1000 }, undefined, {
     fetch: async (url, options) => {
@@ -235,7 +235,7 @@ test('preserves non-retryable HTTP error metadata', async () => {
 });
 
 test('accepts a null caller signal with a configured timeout', async () => {
-  let receivedSignal;
+  let receivedSignal = undefined;
   let response = await fetchWrapper('get', 'data:text/plain,ok', { signal: null, timeout: 1000 }, undefined, {
     fetch: async (url, options) => {
       receivedSignal = options.signal;
@@ -316,7 +316,7 @@ for (let failure of ['http', 'transport']) {
   for (let streamType of ['web', 'node', 'async iterable']) {
     for (let bodySource of ['data', 'options']) {
       test('preserves ' + failure + ' failure for a ' + streamType + ' stream passed through ' + bodySource, async () => {
-        let body;
+        let body = undefined;
         if (streamType === 'node') {
           body = Readable.from(['payload']);
         } else if (streamType === 'async iterable') {
