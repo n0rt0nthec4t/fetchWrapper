@@ -1,6 +1,6 @@
 # fetchWrapper
 
-`fetchWrapper` is a dependency-free Node.js module for GET and POST requests. It wraps the native Fetch API with per-attempt timeouts, caller cancellation, retries, automatic JSON request bodies, and structured errors. Successful requests return the native `Response` so callers control how the response body is read.
+`fetchWrapper` is a dependency-free Node.js module for GET and POST requests. It wraps the native Fetch API with per-attempt timeouts, caller cancellation, retries, automatic JSON request bodies, optional response-size limits, and structured errors. Successful requests return a standard `Response` so callers control how the response body is read.
 
 The repository is intended to be consumed as a Git submodule. It is not published as an npm package.
 
@@ -59,10 +59,25 @@ Standard fetch options plus these wrapper options:
 | --------- | ------------------------------------------------------------------------- |
 | `retry`   | Total number of attempts, including the initial request. Defaults to `1`. |
 | `timeout` | Per-attempt timeout in milliseconds.                                      |
+| `maxResponseBytes` | Optional maximum response body size in bytes; success and error bodies are both limited. |
 
 A supplied `signal` is preserved. When both `signal` and `timeout` are present, either can abort the request. A null signal is treated as absent when applying a timeout. Explicit caller cancellation also interrupts retry backoff and prevents another attempt.
 
 Retries use exponential delays beginning at 500 milliseconds. HTTP retries are limited to status codes `408`, `429`, `500`, `502`, `503`, and `504`. Selected Fetch and Undici transport failures are also retried.
+
+When supplied, `maxResponseBytes` must be a non-negative safe integer (zero allows
+only empty bodies). It limits bytes delivered by the response stream, including
+decompressed bytes, rather than trusting `Content-Length`. Without it, response
+behaviour is unchanged. The option is not forwarded to the underlying fetch.
+
+Limited responses retain streaming reads, status, headers, URL, redirect/type
+metadata and cloning. Reading beyond the limit cancels the upstream body and
+rejects with `code: 'ERR_RESPONSE_TOO_LARGE'`. For successful HTTP responses this
+happens when consuming the body (`text()`, `json()`, `arrayBuffer()` or a reader).
+For HTTP failures, `fetchWrapper` consumes the error body itself; an oversized
+body rejects the request with that code and the HTTP `status`, without retaining
+partial body content. Existing retries of transient HTTP statuses still occur
+before reading their discarded bodies.
 
 ### `data`
 

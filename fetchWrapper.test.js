@@ -398,3 +398,174 @@ test('retries a replayable JSON body overriding a streaming options body', async
   assert.equal(attempts, 2);
   assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
 });
+
+// Size limits are opt-in and apply to bytes actually consumed from the stream.
+test('unlimited requests retain the original Response', async () => {
+  let original = new globalThis.Response('unchanged');
+  assert.equal(await fetchWrapper('get', 'https://example.test', {}, undefined, { fetch: async () => original }), original);
+});
+
+for (let maxResponseBytes of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1, '10', null]) {
+  test('rejects invalid maxResponseBytes: ' + String(maxResponseBytes), async () => {
+    await assert.rejects(
+      fetchWrapper('get', 'https://example.test', { maxResponseBytes }, undefined, {
+        fetch: async () => assert.fail('Invalid limits must fail before network work'),
+      }),
+      RangeError,
+    );
+  });
+}
+
+test('limited responses preserve metadata, cloning and JSON consumption at the byte boundary', async () => {
+  let original = new globalThis.Response('{"value":"€"}', {
+    headers: { 'Content-Type': 'application/json' }, status: 201, statusText: 'Created',
+  });
+  Object.defineProperties(original, {
+    url: { value: 'https://example.test/final' },
+    redirected: { value: true },
+    type: { value: 'cors' },
+  });
+  let options = { maxResponseBytes: new globalThis.TextEncoder().encode('{"value":"€"}').byteLength };
+  let response = await fetchWrapper('get', 'https://example.test', options, undefined, {
+    fetch: async (url, received) => {
+      assert.equal(Object.hasOwn(received, 'maxResponseBytes'), false);
+      return original;
+    },
+  });
+  assert.equal(response instanceof globalThis.Response, true);
+  let clone = response.clone();
+  for (let candidate of [response, clone, clone.clone()]) {
+    assert.equal(candidate.url, original.url);
+    assert.equal(candidate.redirected, true);
+    assert.equal(candidate.type, 'cors');
+    assert.equal(candidate.status, 201);
+    assert.equal(candidate.statusText, 'Created');
+    assert.equal(candidate.headers.get('Content-Type'), 'application/json');
+    assert.equal(candidate.bodyUsed, false);
+    assert.deepEqual(await candidate.json(), { value: '€' });
+    assert.equal(candidate.bodyUsed, true);
+    assert.throws(() => candidate.clone(), TypeError);
+  }
+  assert.equal(options.maxResponseBytes, 15);
+});
+
+for (let lengthHeader of [undefined, '1', '100000']) {
+  test('oversized chunked success cancels the source despite Content-Length ' + String(lengthHeader), async () => {
+    let cancelled = false;
+    let pulls = 0;
+    let response = await fetchWrapper('get', 'https://example.test', { maxResponseBytes: 3 }, undefined, {
+      fetch: async () =>
+        new globalThis.Response(
+          new globalThis.ReadableStream({
+            pull(controller) {
+              pulls++;
+              controller.enqueue(new Uint8Array([1, 2]));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { headers: lengthHeader === undefined ? {} : { 'Content-Length': lengthHeader } },
+        ),
+    });
+    await assert.rejects(response.arrayBuffer(), { code: 'ERR_RESPONSE_TOO_LARGE' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(cancelled, true);
+    assert.equal(pulls < 5, true, 'stop pulling an unbounded source after crossing the limit');
+  });
+}
+
+test('limited raw readers enforce byte counts and propagate consumer cancellation', async () => {
+  let cancelled;
+  let response = await fetchWrapper('get', 'https://example.test', { maxResponseBytes: 3 }, undefined, {
+    fetch: async () =>
+      new globalThis.Response(
+        new globalThis.ReadableStream({
+          pull(controller) {
+            controller.enqueue(new globalThis.TextEncoder().encode('€'));
+          },
+          cancel(reason) {
+            cancelled = reason;
+          },
+        }),
+      ),
+  });
+  let reader = response.body.getReader();
+  assert.equal((await reader.read()).value.byteLength, 3);
+  await reader.cancel('consumer stopped');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cancelled, 'consumer stopped');
+});
+
+test('oversized error bodies retain status without saving partial private content or retrying', async () => {
+  let cancelled = false;
+  let calls = 0;
+  await assert.rejects(
+    fetchWrapper('get', 'https://example.test', { maxResponseBytes: 4, retry: 3 }, undefined, {
+      fetch: async () => {
+        calls++;
+        return new globalThis.Response(
+          new globalThis.ReadableStream({
+            pull(controller) {
+              controller.enqueue(new globalThis.TextEncoder().encode('private-secret'));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+          { status: 400 },
+        );
+      },
+      delay: async () => assert.fail('Oversized bodies are terminal'),
+    }),
+    (error) => {
+      assert.equal(error.code, 'ERR_RESPONSE_TOO_LARGE');
+      assert.equal(error.status, 400);
+      assert.equal(error.body, undefined);
+      assert.equal(error.message.includes('private-secret'), false);
+      return true;
+    },
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(cancelled, true);
+  assert.equal(calls, 1);
+});
+
+test('bounded HTTP errors within the limit preserve their existing error details', async () => {
+  await assert.rejects(
+    fetchWrapper('get', 'https://example.test', { maxResponseBytes: 4 }, undefined, {
+      fetch: async () => new globalThis.Response('oops', { status: 404 }),
+    }),
+    (error) => {
+      assert.equal(error.code, 404);
+      assert.equal(error.status, 404);
+      assert.equal(error.body, 'oops');
+      return true;
+    },
+  );
+});
+
+test('zero-byte limits accept empty and bodyless responses', async () => {
+  for (let original of [new globalThis.Response(''), new globalThis.Response(null, { status: 204 })]) {
+    let response = await fetchWrapper('get', 'https://example.test', { maxResponseBytes: 0 }, undefined, { fetch: async () => original });
+    assert.equal(await response.text(), '');
+  }
+});
+
+test('caller cancellation still interrupts a limited body after headers arrive', async () => {
+  let controller = new globalThis.AbortController();
+  let reason = new Error('cancelled after headers');
+  let response = await fetchWrapper('get', 'https://example.test', { maxResponseBytes: 4, signal: controller.signal }, undefined, {
+    fetch: async (url, options) =>
+      new globalThis.Response(
+        new globalThis.ReadableStream({
+          start(stream) {
+            options.signal.addEventListener('abort', () => stream.error(options.signal.reason), { once: true });
+          },
+        }),
+      ),
+  });
+  let pending = response.text();
+  controller.abort(reason);
+  await assert.rejects(pending, (error) => error === reason);
+});

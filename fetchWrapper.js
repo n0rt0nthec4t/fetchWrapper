@@ -2,7 +2,7 @@
 //
 // Provides a small fetch abstraction shared by Accfactory projects. It handles
 // request timeouts, caller cancellation, retry backoff, JSON request bodies,
-// response cleanup, and structured HTTP errors without adding runtime packages.
+// response cleanup, optional response-size limits, and structured HTTP errors without runtime packages.
 //
 // Responsibilities:
 // - Validate the supported GET and POST request boundary
@@ -10,16 +10,39 @@
 // - Apply per-attempt timeouts without discarding caller cancellation
 // - Retry selected transient HTTP and transport failures
 // - Preserve HTTP status and response body details on final errors
+// - Optionally limit streamed success and error bodies while retaining the Response interface
 // - Allow transport and delay injection for deterministic tests
 //
-// Code version 2026.12.02
+// Code version 2026.12.07
 // Mark Hulskamp
 'use strict';
 
-// Define nodejs module requirements
+// Define node.js modules
 import { setTimeout as wait } from 'node:timers/promises';
 
+// Define constants
 const RETRYABLE_HTTP_STATUS = [408, 429, 500, 502, 503, 504];
+
+// Response bodies cannot be replaced in place, so the size limit needs a new
+// Response around the filtered stream. Its constructor copies status and headers,
+// but does not copy fetch's URL, redirect flag or response type.
+// Keep this small subclass so clone() also preserves that metadata; copying it
+// only onto the first response would lose it again when a caller clones it.
+class BoundedResponse extends globalThis.Response {
+  constructor(response, body) {
+    super(body, response);
+    Object.defineProperties(this, {
+      url: { value: response.url },
+      redirected: { value: response.redirected },
+      type: { value: response.type },
+    });
+  }
+
+  clone() {
+    // Native cloning tees the already-limited body; only metadata needs restoring.
+    return new BoundedResponse(this, super.clone().body);
+  }
+}
 
 /**
  * Wrapper-specific fetch options.
@@ -29,6 +52,8 @@ const RETRYABLE_HTTP_STATUS = [408, 429, 500, 502, 503, 504];
  * @typedef {RequestInit & object} FetchWrapperOptions
  * @property {number} [retry=1] Maximum number of request attempts, including the initial attempt.
  * @property {number} [timeout] Per-attempt timeout in milliseconds.
+ * @property {number} [maxResponseBytes] Non-negative safe integer limiting bytes read from success and error bodies.
+ * Body consumption rejects with code ERR_RESPONSE_TOO_LARGE when the limit is exceeded. Omitted by default.
  */
 
 /**
@@ -53,6 +78,7 @@ const RETRYABLE_HTTP_STATUS = [408, 429, 500, 502, 503, 504];
  * @param {FetchWrapperDependencies} [dependencies={}] Optional fetch and delay implementations used primarily for testing.
  * @returns {Promise<Response|undefined>} Fetch response, or undefined when the request arguments fail initial validation.
  * @throws {TypeError} If the selected fetch or delay implementation is not a function.
+ * @throws {RangeError} If maxResponseBytes is supplied without a non-negative safe integer value.
  * @throws {Error} When the request ultimately fails after retry handling, including HTTP failures and invalid URLs.
  */
 async function fetchWrapper(method, url, options = {}, data, dependencies = {}) {
@@ -66,6 +92,10 @@ async function fetchWrapper(method, url, options = {}, data, dependencies = {}) 
     options.constructor !== Object
   ) {
     return;
+  }
+
+  if (options.maxResponseBytes !== undefined && (Number.isSafeInteger(options.maxResponseBytes) !== true || options.maxResponseBytes < 0)) {
+    throw new RangeError('maxResponseBytes must be a non-negative safe integer');
   }
 
   // Keep injectable test boundaries separate from options passed to fetch.
@@ -100,6 +130,8 @@ async function fetchRequest(method, url, options, data, fetchImplementation, del
   let configuredRetry = Number(options.retry);
   let retry = Number.isFinite(configuredRetry) === true && configuredRetry > 0 ? Math.max(1, Math.floor(configuredRetry)) : 1;
 
+  let maxResponseBytes = options.maxResponseBytes;
+
   // Remove wrapper-only values from a clone, leaving caller options unchanged.
   let fetchOptions = {
     ...options,
@@ -107,6 +139,7 @@ async function fetchRequest(method, url, options, data, fetchImplementation, del
   };
   delete fetchOptions.retry;
   delete fetchOptions.timeout;
+  delete fetchOptions.maxResponseBytes;
 
   // Apply timeout per attempt while preserving caller-controlled cancellation.
   if (Number.isFinite(Number(options.timeout)) === true && Number(options.timeout) > 0) {
@@ -145,6 +178,25 @@ async function fetchRequest(method, url, options, data, fetchImplementation, del
   try {
     let response = await fetchImplementation(url, fetchOptions);
 
+    if (maxResponseBytes !== undefined && response.body !== null && response.body !== undefined) {
+      // Count delivered bytes rather than trusting Content-Length, which can be
+      // absent, inaccurate or describe compressed bytes. Stream errors cancel
+      // the upstream body; callers can still use text/json/arrayBuffer or a reader.
+      let size = 0;
+      let body = response.body.pipeThrough(
+        new globalThis.TransformStream({
+          transform(chunk, controller) {
+            size += chunk.byteLength;
+            if (size > maxResponseBytes) {
+              throw Object.assign(new Error('Response exceeds maxResponseBytes'), { code: 'ERR_RESPONSE_TOO_LARGE' });
+            }
+            controller.enqueue(chunk);
+          },
+        }),
+      );
+      response = new BoundedResponse(response, body);
+    }
+
     if (response?.ok === false) {
       let retryableStatus = RETRYABLE_HTTP_STATUS.includes(response.status) === true;
 
@@ -166,7 +218,11 @@ async function fetchRequest(method, url, options, data, fetchImplementation, del
       let body = '';
       try {
         body = await response.text();
-      } catch {
+      } catch (error) {
+        if (error?.code === 'ERR_RESPONSE_TOO_LARGE') {
+          // Keep the status, but never retain an oversized error body or retry it.
+          throw Object.assign(error, { status: response.status });
+        }
         // HTTP status remains useful when response text cannot be read.
       }
 

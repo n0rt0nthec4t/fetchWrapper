@@ -4,6 +4,14 @@ All notable changes to `fetchWrapper` are documented in this file.
 
 The project follows [Semantic Versioning](https://semver.org/).
 
+## 2026.12.07
+
+### Added
+
+- Optional `maxResponseBytes` limit for success and error response streams, cancelling oversized bodies with `ERR_RESPONSE_TOO_LARGE`
+- Preserve response metadata and cloning when limiting a stream; keep unlimited requests unchanged
+- Cover exact byte boundaries, misleading Content-Length, cancellation, HTTP errors and private partial-body handling
+
 ## 2026.10.17
 
 ### Fixed
