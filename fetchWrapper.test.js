@@ -476,7 +476,7 @@ for (let lengthHeader of [undefined, '1', '100000']) {
 }
 
 test('limited raw readers enforce byte counts and propagate consumer cancellation', async () => {
-  let cancelled;
+  let cancelled = undefined;
   let response = await fetchWrapper('get', 'https://example.test', { maxResponseBytes: 3 }, undefined, {
     fetch: async () =>
       new globalThis.Response(
